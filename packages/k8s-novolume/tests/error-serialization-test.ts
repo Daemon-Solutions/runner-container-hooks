@@ -71,14 +71,19 @@ class MockCopyWebSocket extends EventEmitter {
   readyState = 1
   ping = jest.fn()
   close = jest.fn(() => {
-    this.readyState = 3
-    process.nextTick(() => this.emit('close'))
+    process.nextTick(() => this.drop())
   })
+
+  drop(): void {
+    this.readyState = 3
+    this.emit('close')
+  }
 }
 
 describe('error serialization', () => {
   beforeEach(() => {
     jest.clearAllMocks()
+    mockExec.mockReset()
     jest.mocked(tar.extract).mockImplementation(
       () =>
         new Writable({
@@ -88,13 +93,85 @@ describe('error serialization', () => {
         })
     )
     process.env['ACTIONS_RUNNER_KUBERNETES_NAMESPACE'] = 'test-namespace'
+    delete process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED']
   })
 
   afterEach(() => {
     delete process.env['ACTIONS_RUNNER_KUBERNETES_NAMESPACE']
+    delete process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED']
   })
 
   describe('execCpToPod', () => {
+    type UploadResult =
+      | 'marker-present'
+      | 'marker-missing'
+      | 'marker-indeterminate'
+
+    function commandFrom(args: unknown[]): string[] {
+      return args[3] as string[]
+    }
+
+    function statusFrom(
+      args: unknown[]
+    ): (status: { status: string; message?: string }) => void {
+      return args[8] as (status: { status: string; message?: string }) => void
+    }
+
+    function dropLater(socket: MockCopyWebSocket): void {
+      setImmediate(() => socket.drop())
+    }
+
+    function mockCloseBeforeStatusUploads(
+      markerResult: UploadResult,
+      uploadStderr = ''
+    ): void {
+      mockExec.mockImplementation(async (...args: unknown[]) => {
+        const command = commandFrom(args)
+        const socket = new MockCopyWebSocket()
+
+        if (command[2].startsWith('tar xf ')) {
+          if (uploadStderr) {
+            const stderr = args[5] as NodeJS.WritableStream
+            stderr.write(uploadStderr)
+          }
+          dropLater(socket)
+          return socket
+        }
+
+        if (
+          command[2].startsWith('test -f /tmp/.runner-container-hooks-upload-')
+        ) {
+          if (markerResult === 'marker-indeterminate') {
+            dropLater(socket)
+          } else {
+            statusFrom(args)({
+              status: markerResult === 'marker-present' ? 'Success' : 'Failure',
+              message:
+                markerResult === 'marker-present' ? undefined : 'not found'
+            })
+          }
+          return socket
+        }
+
+        statusFrom(args)({ status: 'Success' })
+        return socket
+      })
+    }
+
+    function uploadCalls(): unknown[][] {
+      return mockExec.mock.calls.filter(call =>
+        commandFrom(call)[2].startsWith('tar xf ')
+      )
+    }
+
+    function markerCalls(): unknown[][] {
+      return mockExec.mock.calls.filter(call =>
+        commandFrom(call)[2].startsWith(
+          'test -f /tmp/.runner-container-hooks-upload-'
+        )
+      )
+    }
+
     function mockSuccessfulUpload(): void {
       mockExec
         .mockImplementationOnce(
@@ -185,6 +262,191 @@ describe('error serialization', () => {
       ).rejects.toMatchObject({
         message: expect.not.stringContaining('{}')
       })
+    })
+
+    it('confirms a marker before accepting close-before-status', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = 'true'
+      mockCloseBeforeStatusUploads('marker-present')
+      const source = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-upload-'))
+
+      try {
+        await expect(
+          execCpToPod('test-pod', source, '/workspace')
+        ).resolves.toBeUndefined()
+
+        expect(uploadCalls()).toHaveLength(1)
+        expect(markerCalls()).toHaveLength(1)
+        const uploadCommand = commandFrom(uploadCalls()[0])[2]
+        const match = uploadCommand.match(
+          /if \[ "\$upload_complete" = "1" \]; then \{ : > (\/tmp\/\.runner-container-hooks-upload-[\w-]+)\.tmp && mv \1\.tmp \1; \} 2>\/dev\/null; else false; fi$/
+        )
+        expect(match).not.toBeNull()
+        // The confirmation checks exactly this attempt's marker.
+        expect(commandFrom(markerCalls()[0])[2]).toBe(
+          `test -f ${(match as RegExpMatchArray)[1]}`
+        )
+      } finally {
+        fs.rmSync(source, { recursive: true, force: true })
+      }
+    })
+
+    it('gates the marker on the archive sentinel and tar status only', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = 'true'
+      mockCloseBeforeStatusUploads('marker-missing')
+
+      await expect(
+        execCpToPod('test-pod', '/tmp/src', '/workspace')
+      ).rejects.toThrow('cpToPod failed after 30 attempts')
+
+      const uploadCommand = commandFrom(uploadCalls()[0])[2]
+      const uploadId = (
+        uploadCommand.match(
+          /\/tmp\/\.runner-container-hooks-upload-([\w-]+)\.tmp/
+        ) as RegExpMatchArray
+      )[1]
+      const sentinelName = `.runner-container-hooks-upload-${uploadId}.complete`
+      expect(uploadCommand).toBe(
+        'tar xf - --no-same-owner -C /workspace 2>/dev/null; ' +
+          'tar_status=$?; ' +
+          `if [ "$tar_status" = "0" ] && [ -f /workspace/${sentinelName} ]; then upload_complete=1; else upload_complete=0; fi; ` +
+          `rm -f /workspace/${sentinelName} 2>/dev/null; ` +
+          // Permission adjustment stays best-effort, as in the default command.
+          'if [ "$(id -u)" = "0" ]; then chown -R 1001:1001 /workspace 2>/dev/null; ' +
+          'else find /workspace -type f -exec chmod go+rw {} \\; 2>/dev/null; ' +
+          'find /workspace -type d -exec chmod go+rwx {} \\; 2>/dev/null; fi; ' +
+          'if [ "$upload_complete" = "1" ]; then ' +
+          `{ : > /tmp/.runner-container-hooks-upload-${uploadId}.tmp && ` +
+          `mv /tmp/.runner-container-hooks-upload-${uploadId}.tmp /tmp/.runner-container-hooks-upload-${uploadId}; } 2>/dev/null; else false; fi`
+      )
+
+      // The sentinel is the archive's final entry, appended before finalizing.
+      const packCall = jest.mocked(tar.pack).mock.calls[0] as unknown[]
+      expect(packCall[0]).toBe('/tmp/src')
+      const packOptions = packCall[1] as {
+        finalize: boolean
+        finish: (pack: { entry: jest.Mock; finalize: jest.Mock }) => void
+      }
+      expect(packOptions.finalize).toBe(false)
+      const order: string[] = []
+      const fakePack = {
+        entry: jest.fn(() => order.push('entry')),
+        finalize: jest.fn(() => order.push('finalize'))
+      }
+      packOptions.finish(fakePack)
+      expect(fakePack.entry).toHaveBeenCalledWith(
+        { name: sentinelName, type: 'file', size: 0, mode: 0o644 },
+        ''
+      )
+      expect(order).toEqual(['entry', 'finalize'])
+    })
+
+    it('retries and fails closed when the marker is not confirmed', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = '1'
+      mockCloseBeforeStatusUploads('marker-missing')
+
+      await expect(
+        execCpToPod('test-pod', '/tmp/src', '/workspace')
+      ).rejects.toThrow('cpToPod failed after 30 attempts')
+      expect(uploadCalls()).toHaveLength(30)
+      expect(markerCalls()).toHaveLength(30)
+      expect(
+        new Set(uploadCalls().map(call => commandFrom(call)[2])).size
+      ).toBe(30)
+    })
+
+    it('retries when an incomplete upload reports a failure status', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = 'true'
+      mockExec.mockImplementation(async (...args: unknown[]) => {
+        statusFrom(args)({ status: 'Failure', message: 'tar exited 2' })
+        return new MockCopyWebSocket()
+      })
+
+      await expect(
+        execCpToPod('test-pod', '/tmp/src', '/workspace')
+      ).rejects.toThrow('cpToPod failed after 30 attempts')
+      expect(uploadCalls()).toHaveLength(30)
+      expect(markerCalls()).toHaveLength(0)
+    })
+
+    it('does not confirm an upload that produced stderr', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = 'true'
+      mockCloseBeforeStatusUploads('marker-present', 'tar failed')
+
+      await expect(
+        execCpToPod('test-pod', '/tmp/src', '/workspace')
+      ).rejects.toThrow('cpToPod failed after 30 attempts')
+      expect(uploadCalls()).toHaveLength(30)
+      expect(markerCalls()).toHaveLength(0)
+    })
+
+    it('retries and fails closed when marker confirmation is indeterminate', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = 'true'
+      mockCloseBeforeStatusUploads('marker-indeterminate')
+
+      await expect(
+        execCpToPod('test-pod', '/tmp/src', '/workspace')
+      ).rejects.toThrow('cpToPod failed after 30 attempts')
+      expect(uploadCalls()).toHaveLength(30)
+      expect(markerCalls()).toHaveLength(30)
+    })
+
+    it('keeps close-before-status behavior unchanged when the flag is off', async () => {
+      mockExec.mockImplementation(async () => {
+        const socket = new MockCopyWebSocket()
+        dropLater(socket)
+        return socket
+      })
+
+      await expect(
+        execCpToPod('test-pod', '/tmp/src', '/workspace')
+      ).rejects.toThrow('cpToPod failed after 30 attempts')
+      expect(mockExec).toHaveBeenCalledTimes(30)
+      expect(markerCalls()).toHaveLength(0)
+      expect(commandFrom(mockExec.mock.calls[0])[2]).toBe(
+        'tar xf - --no-same-owner -C /workspace 2>/dev/null; if [ "$(id -u)" = "0" ]; then chown -R 1001:1001 /workspace 2>/dev/null; else find /workspace -type f -exec chmod go+rw {} \\; 2>/dev/null; find /workspace -type d -exec chmod go+rwx {} \\; 2>/dev/null; fi'
+      )
+      // No archive sentinel is appended when the flag is off.
+      expect(jest.mocked(tar.pack).mock.calls[0]).toEqual(['/tmp/src'])
+    })
+
+    it('keeps accepting a stderr-free failure status when the flag is off', async () => {
+      mockExec.mockImplementation(async (...args: unknown[]) => {
+        const status = commandFrom(args)[2].startsWith('tar xf ')
+          ? { status: 'Failure', message: 'permission adjustment failed' }
+          : { status: 'Success' }
+        statusFrom(args)(status)
+        return new MockCopyWebSocket()
+      })
+      const source = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-upload-'))
+
+      try {
+        await expect(
+          execCpToPod('test-pod', source, '/workspace')
+        ).resolves.toBeUndefined()
+        expect(uploadCalls()).toHaveLength(1)
+      } finally {
+        fs.rmSync(source, { recursive: true, force: true })
+      }
+    })
+
+    it('does not run marker confirmation after a normal status frame', async () => {
+      process.env['ACTIONS_RUNNER_EXEC_RESUME_ENABLED'] = 'true'
+      mockExec.mockImplementation(async (...args: unknown[]) => {
+        statusFrom(args)({ status: 'Success' })
+        return new MockCopyWebSocket()
+      })
+      const source = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-upload-'))
+
+      try {
+        await expect(
+          execCpToPod('test-pod', source, '/workspace')
+        ).resolves.toBeUndefined()
+        expect(uploadCalls()).toHaveLength(1)
+        expect(markerCalls()).toHaveLength(0)
+        expect(mockExec).toHaveBeenCalledTimes(2)
+      } finally {
+        fs.rmSync(source, { recursive: true, force: true })
+      }
     })
   })
 

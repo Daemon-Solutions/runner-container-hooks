@@ -8,6 +8,7 @@ import * as stream from 'stream'
 import { finished } from 'stream/promises'
 import { WritableStreamBuffer } from 'stream-buffers'
 import { createHash } from 'crypto'
+import { v4 as uuidv4 } from 'uuid'
 import type { ContainerInfo, Registry } from 'hooklib'
 import {
   getSecretName,
@@ -40,6 +41,7 @@ const k8sBatchV1Api = kc.makeApiClient(k8s.BatchV1Api)
 const k8sAuthorizationV1Api = kc.makeApiClient(k8s.AuthorizationV1Api)
 
 const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = 10 * 60 // 10 min
+const UPLOAD_MARKER_CONFIRM_TIMEOUT_MS = 5000
 
 export class ExecPodStepClosedBeforeStatusError extends Error {
   constructor() {
@@ -723,6 +725,116 @@ export async function localCalculateOutputHashSorted(
   })
 }
 
+async function confirmUploadMarker(
+  podName: string,
+  markerPath: string
+): Promise<boolean> {
+  const exec = new k8s.Exec(kc)
+
+  return await new Promise<boolean>((resolve, reject) => {
+    let settled = false
+    let socket: HeartbeatWebSocket | null = null
+
+    const closeSocket = (): void => {
+      const currentSocket = socket
+      socket = null
+      if (
+        !currentSocket ||
+        (currentSocket.readyState !== 0 && currentSocket.readyState !== 1)
+      ) {
+        return
+      }
+      try {
+        currentSocket.close()
+      } catch {
+        // ignore errors closing an already-closing socket
+      }
+    }
+
+    const settle = (callback: () => void, close = true): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      if (close) closeSocket()
+      callback()
+    }
+
+    const timeout = setTimeout(
+      () => settle(() => reject(new Error('upload marker check timed out'))),
+      UPLOAD_MARKER_CONFIRM_TIMEOUT_MS
+    )
+
+    exec
+      .exec(
+        namespace(),
+        podName,
+        JOB_CONTAINER_NAME,
+        ['sh', '-c', `test -f ${shlex.quote(markerPath)}`],
+        null,
+        null,
+        null,
+        false,
+        status => settle(() => resolve(status.status === 'Success'))
+      )
+      .then(websocket => {
+        socket = websocket
+        if (settled) {
+          closeSocket()
+          return
+        }
+        websocket?.once('close', () =>
+          settle(
+            () => reject(new Error('upload marker check closed before status')),
+            false
+          )
+        )
+      })
+      .catch(error => settle(() => reject(error)))
+  })
+}
+
+interface TarPackWithEntry {
+  entry(
+    header: { name: string; type: string; size: number; mode: number },
+    content: string
+  ): unknown
+  finalize(): void
+}
+
+// Builds the opt-in upload command. Ownership/permission adjustment always runs
+// and stays best-effort, exactly as in the default command (whose exit status is
+// ignored), so it never decides completion. The command succeeds and writes the
+// completion marker (temp file + mv) after that adjustment only when tar
+// succeeded and the archive's final sentinel entry arrived; otherwise it fails.
+// The sentinel is always removed so it never remains in the workspace.
+function uploadCompletionMarkerCommand(
+  containerPath: string,
+  archiveSentinelName: string,
+  markerPath: string
+): string {
+  const target = shlex.quote(containerPath)
+  const sentinel = shlex.quote(
+    path.posix.join(containerPath, archiveSentinelName)
+  )
+  const marker = shlex.quote(markerPath)
+  const markerTemp = shlex.quote(`${markerPath}.tmp`)
+  return (
+    `tar xf - --no-same-owner -C ${target} 2>/dev/null; ` +
+    `tar_status=$?; ` +
+    `if [ "$tar_status" = "0" ] && [ -f ${sentinel} ]; then upload_complete=1; else upload_complete=0; fi; ` +
+    `rm -f ${sentinel} 2>/dev/null; ` +
+    `if [ "$(id -u)" = "0" ]; then ` +
+    `chown -R 1001:1001 ${target} 2>/dev/null; ` +
+    `else ` +
+    `find ${target} -type f -exec chmod go+rw {} \\; 2>/dev/null; ` +
+    `find ${target} -type d -exec chmod go+rwx {} \\; 2>/dev/null; ` +
+    `fi; ` +
+    `if [ "$upload_complete" = "1" ]; then ` +
+    `{ : > ${markerTemp} && mv ${markerTemp} ${marker}; } 2>/dev/null; ` +
+    `else false; fi`
+  )
+}
+
 export async function execCpToPod(
   podName: string,
   runnerPath: string,
@@ -730,6 +842,7 @@ export async function execCpToPod(
 ): Promise<void> {
   core.debug(`Copying ${runnerPath} to pod ${podName} at ${containerPath}`)
 
+  const uploadCompletionAccommodationEnabled = execResumeEnabled()
   let attempt = 0
   while (true) {
     try {
@@ -737,22 +850,60 @@ export async function execCpToPod(
       // Use tar to extract with --no-same-owner to avoid ownership issues.
       // Root exec sessions can restore runner ownership; non-root sessions make
       // the extracted files writable by the runner through group/other access.
-      const command = [
-        'sh',
-        '-c',
+      const currentCommand =
         `tar xf - --no-same-owner -C ${shlex.quote(containerPath)} 2>/dev/null; ` +
-          `if [ "$(id -u)" = "0" ]; then ` +
-          `chown -R 1001:1001 ${shlex.quote(containerPath)} 2>/dev/null; ` +
-          `else ` +
-          `find ${shlex.quote(containerPath)} -type f -exec chmod go+rw {} \\; 2>/dev/null; ` +
-          `find ${shlex.quote(containerPath)} -type d -exec chmod go+rwx {} \\; 2>/dev/null; ` +
-          `fi`
-      ]
-      const readStream = tar.pack(runnerPath)
+        `if [ "$(id -u)" = "0" ]; then ` +
+        `chown -R 1001:1001 ${shlex.quote(containerPath)} 2>/dev/null; ` +
+        `else ` +
+        `find ${shlex.quote(containerPath)} -type f -exec chmod go+rw {} \\; 2>/dev/null; ` +
+        `find ${shlex.quote(containerPath)} -type d -exec chmod go+rwx {} \\; 2>/dev/null; ` +
+        `fi`
+      const uploadId = uploadCompletionAccommodationEnabled
+        ? uuidv4()
+        : undefined
+      const markerPath = uploadId
+        ? `/tmp/.runner-container-hooks-upload-${uploadId}`
+        : undefined
+      // tar exits 0 when its input ends on an entry boundary, so a stream cut
+      // short by a dropped connection can look like a clean extraction. The
+      // archive therefore ends with an empty sentinel entry; only its presence
+      // proves every earlier entry was received.
+      const archiveSentinelName = uploadId
+        ? `.runner-container-hooks-upload-${uploadId}.complete`
+        : undefined
+      const markerCommand =
+        markerPath && archiveSentinelName
+          ? uploadCompletionMarkerCommand(
+              containerPath,
+              archiveSentinelName,
+              markerPath
+            )
+          : currentCommand
+      const command = ['sh', '-c', markerCommand]
+      const readStream = archiveSentinelName
+        ? tar.pack(runnerPath, {
+            finalize: false,
+            finish: (pack: TarPackWithEntry) => {
+              pack.entry(
+                {
+                  name: archiveSentinelName,
+                  type: 'file',
+                  size: 0,
+                  mode: 0o644
+                },
+                ''
+              )
+              pack.finalize()
+            }
+          })
+        : tar.pack(runnerPath)
       const errStream = new WritableStreamBuffer()
       let completed = false
+      let closedBeforeStatus = false
       let heartbeat: WebSocketHeartbeat | undefined
       let socket: HeartbeatWebSocket | undefined
+      let uploadFailed = false
+      let uploadError: unknown
       try {
         await new Promise((resolve, reject) => {
           exec
@@ -774,6 +925,15 @@ export async function execCpToPod(
                       `Error from execCpToPod - status: ${status.status}, details: \n ${errStream.getContentsAsString()}`
                     )
                   )
+                  return
+                }
+                if (markerPath && status.status !== 'Success') {
+                  reject(
+                    new Error(
+                      `Error from execCpToPod - status: ${status.status}`
+                    )
+                  )
+                  return
                 }
                 resolve(status)
               }
@@ -783,16 +943,47 @@ export async function execCpToPod(
               if (completed) {
                 ws.close()
               } else {
+                if (markerPath) {
+                  ws.once('close', () => {
+                    if (!completed) {
+                      closedBeforeStatus = true
+                    }
+                  })
+                }
                 heartbeat = startCopyHeartbeat(ws, reject, () => completed)
               }
             })
             .catch(reject)
         })
+      } catch (error) {
+        uploadFailed = true
+        uploadError = error
       } finally {
         completed = true
         heartbeat?.stop()
         readStream.destroy()
         socket?.close()
+      }
+
+      if (uploadFailed) {
+        if (markerPath && closedBeforeStatus && !errStream.size()) {
+          try {
+            if (await confirmUploadMarker(podName, markerPath)) {
+              core.debug(
+                '[execCpToPod] Confirmed upload completion marker after the copy stream closed before status'
+              )
+              break
+            }
+            core.debug(
+              '[execCpToPod] Upload completion marker was not confirmed'
+            )
+          } catch {
+            core.debug(
+              '[execCpToPod] Upload completion marker check was indeterminate'
+            )
+          }
+        }
+        throw uploadError
       }
       break
     } catch (error) {
