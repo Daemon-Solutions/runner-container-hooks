@@ -1,7 +1,12 @@
 import * as fs from 'fs'
 import * as core from '@actions/core'
 import { RunScriptStepArgs } from 'hooklib'
-import { execCpFromPod, execCpToPod, execPodStep } from '../k8s'
+import {
+  execCpFromPod,
+  execCpToPod,
+  execPodStep,
+  execResumeEnabled
+} from '../k8s'
 import { formatError, writeRunScript } from '../k8s/utils'
 import { JOB_CONTAINER_NAME } from './constants'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
@@ -9,7 +14,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'path'
 export async function runScriptStep(
   args: RunScriptStepArgs,
   state: { jobPod?: unknown } | undefined
-): Promise<void> {
+): Promise<number> {
   if (!state || typeof state.jobPod !== 'string' || !state.jobPod) {
     throw new Error('Job pod is missing from hook state')
   }
@@ -25,12 +30,14 @@ export async function runScriptStep(
 
   // Write the entrypoint first. This will be later coppied to the workflow pod
   const { entryPoint, entryPointArgs, environmentVariables } = args
-  const { containerPath, runnerPath } = writeRunScript(
+  const resumeEnabled = execResumeEnabled()
+  const { containerPath, runnerPath, sentinelPath } = writeRunScript(
     args.workingDirectory,
     entryPoint,
     entryPointArgs,
     args.prependPath,
-    environmentVariables
+    environmentVariables,
+    resumeEnabled
   )
 
   const runnerTemp = `${workdir}/_temp`
@@ -86,11 +93,14 @@ export async function runScriptStep(
   args.entryPoint = 'sh'
   args.entryPointArgs = ['-e', containerPath]
   let stepError: Error | undefined
+  let exitCode: number | undefined
   try {
-    await execPodStep(
+    exitCode = await execPodStep(
       [args.entryPoint, ...args.entryPointArgs],
       state.jobPod,
-      JOB_CONTAINER_NAME
+      JOB_CONTAINER_NAME,
+      undefined,
+      resumeEnabled ? { resume: { sentinelPath } } : undefined
     )
   } catch (err) {
     const message = formatError(err)
@@ -122,6 +132,10 @@ export async function runScriptStep(
   if (stepError) {
     throw stepError
   }
+  if (exitCode === undefined) {
+    throw new Error('script step did not report an exit code')
+  }
+  return exitCode
 }
 
 async function syncWorkspace(

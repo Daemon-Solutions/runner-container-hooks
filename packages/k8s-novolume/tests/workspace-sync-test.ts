@@ -3,13 +3,19 @@ import * as os from 'os'
 import * as path from 'path'
 import { RunScriptStepArgs } from 'hooklib'
 import { runScriptStep } from '../src/hooks/run-script-step'
-import { execCpFromPod, execCpToPod, execPodStep } from '../src/k8s'
+import {
+  execCpFromPod,
+  execCpToPod,
+  execPodStep,
+  execResumeEnabled
+} from '../src/k8s'
 import { writeRunScript } from '../src/k8s/utils'
 
 jest.mock('../src/k8s', () => ({
   execCpFromPod: jest.fn(),
   execCpToPod: jest.fn(),
-  execPodStep: jest.fn()
+  execPodStep: jest.fn(),
+  execResumeEnabled: jest.fn()
 }))
 
 jest.mock('@actions/core', () => ({
@@ -63,8 +69,13 @@ describe('runner workspace synchronization', () => {
     jest.mocked(writeRunScript).mockImplementation(() => {
       const runnerPath = path.join(runnerRoot, '_temp', 'script.sh')
       fs.writeFileSync(runnerPath, 'true')
-      return { runnerPath, containerPath: '/__w/_temp/script.sh' }
+      return {
+        runnerPath,
+        containerPath: '/__w/_temp/script.sh',
+        sentinelPath: '/__w/_temp/script.sh.exit'
+      }
     })
+    jest.mocked(execResumeEnabled).mockReturnValue(false)
     jest.mocked(execPodStep).mockResolvedValue(0)
     jest
       .mocked(execCpToPod)
@@ -92,6 +103,15 @@ describe('runner workspace synchronization', () => {
   it('makes a checked-out local action available to the runner', async () => {
     await runScriptStep(args, state)
 
+    expect(writeRunScript).toHaveBeenCalledWith(
+      '/__w/repo/repo',
+      'sh',
+      ['-c', 'true'],
+      undefined,
+      undefined,
+      false
+    )
+    expect(jest.mocked(execPodStep).mock.calls[2][4]).toBeUndefined()
     expect(
       fs.readFileSync(
         path.join(runnerRoot, 'repo', 'repo', 'composite', 'action.yaml'),
@@ -142,7 +162,7 @@ describe('runner workspace synchronization', () => {
   it('allows script-only jobs without a downloaded actions directory', async () => {
     fs.rmSync(path.join(runnerRoot, '_actions'), { recursive: true })
 
-    await expect(runScriptStep(args, state)).resolves.toBeUndefined()
+    await expect(runScriptStep(args, state)).resolves.toBe(0)
     expect(execCpToPod).not.toHaveBeenCalledWith(
       state.jobPod,
       path.join(runnerRoot, '_actions'),
@@ -192,6 +212,38 @@ describe('runner workspace synchronization', () => {
       .mockRejectedValueOnce(new Error('step exited 1'))
 
     await expect(runScriptStep(args, state)).rejects.toThrow('step exited 1')
+    expect(
+      fs.existsSync(
+        path.join(runnerRoot, 'repo', 'repo', 'composite', 'action.yaml')
+      )
+    ).toBe(true)
+    expect(
+      fs.existsSync(
+        path.join(runnerRoot, '_temp', '_runner_file_commands', 'output')
+      )
+    ).toBe(true)
+  })
+
+  it('returns a non-zero script exit code after synchronizing runner files', async () => {
+    jest.mocked(execResumeEnabled).mockReturnValue(true)
+    jest
+      .mocked(execPodStep)
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(17)
+
+    await expect(runScriptStep(args, state)).resolves.toBe(17)
+    expect(writeRunScript).toHaveBeenCalledWith(
+      '/__w/repo/repo',
+      'sh',
+      ['-c', 'true'],
+      undefined,
+      undefined,
+      true
+    )
+    expect(jest.mocked(execPodStep).mock.calls[2][4]).toEqual({
+      resume: { sentinelPath: '/__w/_temp/script.sh.exit' }
+    })
     expect(
       fs.existsSync(
         path.join(runnerRoot, 'repo', 'repo', 'composite', 'action.yaml')

@@ -41,6 +41,13 @@ const k8sAuthorizationV1Api = kc.makeApiClient(k8s.AuthorizationV1Api)
 
 const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = 10 * 60 // 10 min
 
+export class ExecPodStepClosedBeforeStatusError extends Error {
+  constructor() {
+    super('exec stream closed before the command reported an exit status')
+    this.name = 'ExecPodStepClosedBeforeStatusError'
+  }
+}
+
 export const requiredPermissions = [
   {
     group: '',
@@ -284,6 +291,73 @@ export async function execPodStep(
   command: string[],
   podName: string,
   containerName: string,
+  stdin?: stream.Readable,
+  options?: ExecPodStepOptions
+): Promise<number> {
+  try {
+    return await execPodStepOnce(command, podName, containerName, stdin)
+  } catch (err) {
+    if (
+      err instanceof ExecPodStepClosedBeforeStatusError &&
+      options?.resume &&
+      execResumeEnabled()
+    ) {
+      try {
+        return await waitForExitSentinel(
+          podName,
+          containerName,
+          options.resume.sentinelPath,
+          options.resume.config ?? execResumeConfigFromEnv()
+        )
+      } catch (recoveryError) {
+        core.debug(
+          `[execPodStep] Exit-code recovery failed: ${formatError(recoveryError)}`
+        )
+      }
+    }
+    throw err
+  }
+}
+
+export interface ExecResumeConfig {
+  maxAttempts: number
+  pollIntervalMs: number
+  deadlineMs: number
+}
+
+export interface ExecPodStepOptions {
+  resume?: {
+    sentinelPath: string
+    config?: ExecResumeConfig
+  }
+}
+
+export function execResumeEnabled(): boolean {
+  const value = process.env.ACTIONS_RUNNER_EXEC_RESUME_ENABLED?.toLowerCase()
+  return value === '1' || value === 'true'
+}
+
+function execResumeConfigFromEnv(): ExecResumeConfig {
+  return {
+    maxAttempts: parsePositiveMsEnv(
+      process.env.ACTIONS_RUNNER_EXEC_RESUME_MAX_ATTEMPTS,
+      30
+    ),
+    pollIntervalMs: parsePositiveMsEnv(
+      process.env.ACTIONS_RUNNER_EXEC_RESUME_POLL_INTERVAL_MS,
+      1000
+    ),
+    deadlineMs: parsePositiveMsEnv(
+      process.env.ACTIONS_RUNNER_EXEC_RESUME_DEADLINE_MS,
+      30000
+    )
+  }
+}
+
+async function execPodStepOnce(
+  command: string[],
+  podName: string,
+  containerName: string,
   stdin?: stream.Readable
 ): Promise<number> {
   const exec = new k8s.Exec(kc)
@@ -298,6 +372,7 @@ export async function execPodStep(
   return new Promise<number>((resolve, reject) => {
     core.debug('[execPodStep] About to call exec.exec')
     let ws: HeartbeatWebSocket | null = null
+    let statusReceived = false
 
     exec
       .exec(
@@ -310,6 +385,7 @@ export async function execPodStep(
         stdin ?? null,
         false /* tty */,
         async resp => {
+          statusReceived = true
           core.debug(
             `[execPodStep] execPodStep response: ${JSON.stringify(resp)}`
           )
@@ -344,7 +420,7 @@ export async function execPodStep(
           if (resp.status === 'Success') {
             core.debug(`[execPodStep] Success, code: ${resp.code}`)
             await closeWebSocket()
-            resolve(resp.code || 0)
+            resolve(typeof resp.code === 'number' ? resp.code : 0)
           } else {
             core.debug(
               `[execPodStep] Failure: ${JSON.stringify({ message: resp?.message, details: resp?.details })}`
@@ -358,6 +434,12 @@ export async function execPodStep(
         core.debug('[execPodStep] exec.exec resolved, ws object received')
         ws = websocket
         if (ws) {
+          ws.once('close', () => {
+            if (!statusReceived) {
+              heartbeat.stop()
+              reject(new ExecPodStepClosedBeforeStatusError())
+            }
+          })
           heartbeat.start(ws, reject)
         } else {
           core.warning('[Heartbeat] WebSocket is null, heartbeat not started')
@@ -388,6 +470,141 @@ export async function execPodStep(
 
         reject(e)
       })
+  })
+}
+
+async function waitForExitSentinel(
+  podName: string,
+  containerName: string,
+  sentinelPath: string,
+  config: ExecResumeConfig
+): Promise<number> {
+  const startedAt = Date.now()
+  let attempts = 0
+  core.debug(
+    `[execPodStep] Exec stream closed before status; polling for exit-code sentinel for up to ${config.deadlineMs}ms`
+  )
+
+  while (
+    attempts < config.maxAttempts &&
+    Date.now() - startedAt < config.deadlineMs
+  ) {
+    attempts++
+    const remainingMs = config.deadlineMs - (Date.now() - startedAt)
+    try {
+      const value = await readExitSentinel(
+        podName,
+        containerName,
+        sentinelPath,
+        remainingMs
+      )
+      if (/^\d+$/.test(value)) {
+        const code = Number.parseInt(value, 10)
+        if (code >= 0 && code <= 255) {
+          core.debug(
+            `[execPodStep] Recovered exit code ${code} after ${attempts} sentinel attempt(s)`
+          )
+          return code
+        }
+      }
+      core.debug('[execPodStep] Sentinel contained an invalid exit code')
+    } catch (err) {
+      core.debug(
+        `[execPodStep] Exit-code sentinel attempt ${attempts} failed: ${formatError(err)}`
+      )
+    }
+
+    const elapsedMs = Date.now() - startedAt
+    if (attempts < config.maxAttempts && elapsedMs < config.deadlineMs) {
+      await sleep(
+        Math.min(config.pollIntervalMs, config.deadlineMs - elapsedMs)
+      )
+    }
+  }
+
+  throw new Error('exit-code sentinel recovery exhausted')
+}
+
+async function readExitSentinel(
+  podName: string,
+  containerName: string,
+  sentinelPath: string,
+  timeoutMs: number
+): Promise<string> {
+  const output: Buffer[] = []
+  const outputWriter = new stream.Writable({
+    write(chunk, _encoding, callback) {
+      output.push(Buffer.from(chunk))
+      callback()
+    }
+  })
+  const exec = new k8s.Exec(kc)
+
+  return await new Promise<string>((resolve, reject) => {
+    let settled = false
+    let waiterSocket: HeartbeatWebSocket | null = null
+
+    const closeWaiterSocket = (): void => {
+      const socket = waiterSocket
+      waiterSocket = null
+      if (!socket || (socket.readyState !== 0 && socket.readyState !== 1)) {
+        return
+      }
+      try {
+        socket.close()
+      } catch {
+        // ignore errors closing an already-closing socket
+      }
+    }
+
+    const settle = (callback: () => void, closeSocket = true): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      if (closeSocket) closeWaiterSocket()
+      callback()
+    }
+
+    const timeout = setTimeout(
+      () => settle(() => reject(new Error('sentinel waiter timed out'))),
+      Math.max(1, timeoutMs)
+    )
+
+    exec
+      .exec(
+        namespace(),
+        podName,
+        containerName,
+        [
+          'sh',
+          '-c',
+          `test -f ${shlex.quote(sentinelPath)} && cat ${shlex.quote(sentinelPath)}`
+        ],
+        outputWriter,
+        process.stderr,
+        null,
+        false,
+        resp => {
+          if (resp.status === 'Success') {
+            settle(() => resolve(Buffer.concat(output).toString('utf8').trim()))
+          } else {
+            settle(() =>
+              reject(new Error(resp?.message || 'sentinel not ready'))
+            )
+          }
+        }
+      )
+      .then(websocket => {
+        waiterSocket = websocket
+        if (settled) {
+          closeWaiterSocket()
+          return
+        }
+        websocket?.once('close', () =>
+          settle(() => reject(new ExecPodStepClosedBeforeStatusError()), false)
+        )
+      })
+      .catch(err => settle(() => reject(err)))
   })
 }
 
@@ -518,13 +735,18 @@ export async function execCpToPod(
     try {
       const exec = new k8s.Exec(kc)
       // Use tar to extract with --no-same-owner to avoid ownership issues.
-      // Then use find to fix permissions. The -m flag helps but we also need to fix permissions after.
+      // Root exec sessions can restore runner ownership; non-root sessions make
+      // the extracted files writable by the runner through group/other access.
       const command = [
         'sh',
         '-c',
         `tar xf - --no-same-owner -C ${shlex.quote(containerPath)} 2>/dev/null; ` +
-          `find ${shlex.quote(containerPath)} -type f -exec chmod u+rw {} \\; 2>/dev/null; ` +
-          `find ${shlex.quote(containerPath)} -type d -exec chmod u+rwx {} \\; 2>/dev/null`
+          `if [ "$(id -u)" = "0" ]; then ` +
+          `chown -R 1001:1001 ${shlex.quote(containerPath)} 2>/dev/null; ` +
+          `else ` +
+          `find ${shlex.quote(containerPath)} -type f -exec chmod go+rw {} \\; 2>/dev/null; ` +
+          `find ${shlex.quote(containerPath)} -type d -exec chmod go+rwx {} \\; 2>/dev/null; ` +
+          `fi`
       ]
       const readStream = tar.pack(runnerPath)
       const errStream = new WritableStreamBuffer()

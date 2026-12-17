@@ -7,6 +7,8 @@ Unlike the [k8s hooks](../k8s/README.md), the job pods do not mount the runner's
 
 Workspace transfers use the same WebSocket heartbeat as job steps. Configure it with `ACTIONS_RUNNER_HEARTBEAT_PERIOD_MS` and `ACTIONS_RUNNER_HEARTBEAT_DEADLINE_MS`; timed-out transfers are retried.
 
+Script steps can opt in to recovering their recorded exit code when an exec stream drops before reporting status by setting `ACTIONS_RUNNER_EXEC_RESUME_ENABLED=1` (or `true`). Recovery is off by default, never reruns the script, and does not recover output written after the stream drops. Bounds default to 30 attempts, a 1000 ms poll interval, and a 30000 ms deadline; override them with `ACTIONS_RUNNER_EXEC_RESUME_MAX_ATTEMPTS`, `ACTIONS_RUNNER_EXEC_RESUME_POLL_INTERVAL_MS`, and `ACTIONS_RUNNER_EXEC_RESUME_DEADLINE_MS`.
+
 When copying workspace files from a job pod, the hooks omit absolute symlinks and relative symlinks that point outside the workspace (such as a virtualenv's link to a system interpreter). The job pod's workspace is unchanged. Copies of runner file commands still use the default symlink validation.
 
 Container actions run in separate pods initialized with a snapshot of the job pod's workspace. Their workspace changes are not copied back to the job pod or runner and are discarded when the action pod is deleted. This implementation avoids shared storage and same-node placement requirements, at the cost of copying files between pods and the runner.

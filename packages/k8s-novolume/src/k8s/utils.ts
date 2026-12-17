@@ -59,8 +59,9 @@ export function writeRunScript(
   entryPoint: string,
   entryPointArgs?: string[],
   prependPath?: string[],
-  environmentVariables?: { [key: string]: string }
-): { containerPath: string; runnerPath: string } {
+  environmentVariables?: { [key: string]: string },
+  recordExitSentinel = false
+): { containerPath: string; runnerPath: string; sentinelPath: string } {
   let exportPath = ''
   if (prependPath?.length) {
     // TODO: remove compatibility with typeof prependPath === 'string' as we bump to next major version, the hooks will lose PrependPath compat with runners 2.293.0 and older
@@ -71,21 +72,42 @@ export function writeRunScript(
 
   let environmentPrefix = scriptEnv(environmentVariables)
 
-  const content = `#!/bin/sh -l
+  const filename = `${uuidv4()}.sh`
+  const sentinelPath = `/__w/_temp/${filename}.exit`
+  const sentinelTempPath = `${sentinelPath}.tmp`
+  // Keep the wrapper alive after the command so it can atomically record the
+  // real exit code. Sentinel failures must never replace the command's result.
+  const content = recordExitSentinel
+    ? `#!/bin/sh -l
+set -e
+rm "$0" # remove script after running
+${exportPath}
+cd ${workingDirectory}
+set +e
+${environmentPrefix} ${entryPoint} ${
+        entryPointArgs?.length ? entryPointArgs.join(' ') : ''
+      }
+exit_code=$?
+if ! { printf '%s\\n' "$exit_code" > ${shlex.quote(sentinelTempPath)} && mv ${shlex.quote(sentinelTempPath)} ${shlex.quote(sentinelPath)}; }; then
+  rm -f ${shlex.quote(sentinelTempPath)} || :
+fi
+exit "$exit_code"
+`
+    : `#!/bin/sh -l
 set -e
 rm "$0" # remove script after running
 ${exportPath}
 cd ${workingDirectory} && \
 exec ${environmentPrefix} ${entryPoint} ${
-    entryPointArgs?.length ? entryPointArgs.join(' ') : ''
-  }
+        entryPointArgs?.length ? entryPointArgs.join(' ') : ''
+      }
 `
-  const filename = `${uuidv4()}.sh`
   const entryPointPath = `${process.env.RUNNER_TEMP}/${filename}`
   fs.writeFileSync(entryPointPath, content)
   return {
     containerPath: `/__w/_temp/${filename}`,
-    runnerPath: entryPointPath
+    runnerPath: entryPointPath,
+    sentinelPath
   }
 }
 

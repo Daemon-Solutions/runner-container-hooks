@@ -8,7 +8,7 @@ import { JOB_CONTAINER_NAME } from './constants'
 export async function runScriptStep(
   args: RunScriptStepArgs,
   state
-): Promise<void> {
+): Promise<number> {
   const { entryPoint, entryPointArgs, environmentVariables } = args
   const { containerPath, runnerPath } = writeEntryPointScript(
     args.workingDirectory,
@@ -21,7 +21,7 @@ export async function runScriptStep(
   args.entryPoint = 'sh'
   args.entryPointArgs = ['-e', containerPath]
   try {
-    await execPodStep(
+    return await execPodStep(
       [args.entryPoint, ...args.entryPointArgs],
       state.jobPod,
       JOB_CONTAINER_NAME

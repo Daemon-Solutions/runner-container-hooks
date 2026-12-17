@@ -95,6 +95,72 @@ describe('error serialization', () => {
   })
 
   describe('execCpToPod', () => {
+    function mockSuccessfulUpload(): void {
+      mockExec
+        .mockImplementationOnce(
+          async (
+            _namespace,
+            _pod,
+            _container,
+            _command,
+            _stdout,
+            _stderr,
+            _stdin,
+            _tty,
+            status
+          ) => {
+            status({ status: 'Success' })
+            return new MockCopyWebSocket()
+          }
+        )
+        .mockImplementationOnce(
+          async (
+            _namespace,
+            _pod,
+            _container,
+            _command,
+            _stdout,
+            _stderr,
+            _stdin,
+            _tty,
+            status
+          ) => {
+            status({ status: 'Success' })
+            return new MockCopyWebSocket()
+          }
+        )
+    }
+
+    it('restores runner ownership after extracting as root', async () => {
+      mockSuccessfulUpload()
+      const source = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-upload-'))
+
+      try {
+        await execCpToPod('test-pod', source, '/workspace')
+
+        expect(mockExec.mock.calls[0][3][2]).toContain(
+          'if [ "$(id -u)" = "0" ]; then chown -R 1001:1001 /workspace'
+        )
+      } finally {
+        fs.rmSync(source, { recursive: true, force: true })
+      }
+    })
+
+    it('makes extracted files writable when extraction is non-root', async () => {
+      mockSuccessfulUpload()
+      const source = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-upload-'))
+
+      try {
+        await execCpToPod('test-pod', source, '/workspace')
+
+        expect(mockExec.mock.calls[0][3][2]).toContain(
+          'else find /workspace -type f -exec chmod go+rw {} \\; 2>/dev/null; find /workspace -type d -exec chmod go+rwx {} \\; 2>/dev/null; fi'
+        )
+      } finally {
+        fs.rmSync(source, { recursive: true, force: true })
+      }
+    })
+
     it('should include Error.message in thrown error after retries', async () => {
       mockExec.mockRejectedValue(new Error('connection refused'))
 
