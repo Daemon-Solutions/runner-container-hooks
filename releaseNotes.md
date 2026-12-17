@@ -1,3 +1,9 @@
+# 0.9.3
+
+## Fixes
+
+- k8s-novolume: opt-in OpenShift upload-completion accommodation — with `ACTIONS_RUNNER_EXEC_RESUME_ENABLED` set, workspace uploads that lose their exec status frame are confirmed via a sentinel marker instead of failing, without treating a bare connection close as success.
+
 # 0.9.2
 
 ## Fixes
