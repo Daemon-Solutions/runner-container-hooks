@@ -14,7 +14,7 @@
   "license": "MIT",
   "dependencies": {
     "@actions/core": "^2.0.3",
-    "@kubernetes/client-node": "^2.0.2",
+    "@kubernetes/client-node": "^2.0.3",
     "hooklib": "file:../hooklib",
     "js-yaml": "^5.5.1",
     "shlex": "^3.0.1",
